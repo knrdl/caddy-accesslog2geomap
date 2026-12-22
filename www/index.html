@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Caddy Connections</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.3.1/ol.css">
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      font-family: sans-serif;
+    }
+    #map {
+      width: 100%;
+      height: 100%;
+    }
+    #tooltip {
+      position: absolute;
+      display: none;
+      padding: 6px 10px;
+      background: rgba(0, 0, 0, 0.75);
+      color: #fff;
+      border-radius: 4px;
+      font-size: 13px;
+      line-height: 1.5;
+      pointer-events: none;
+      white-space: nowrap;
+      z-index: 10;
+    }
+    #tooltip .ok { color: #7ee787; }
+    #tooltip .fail { color: #ff7b72; }
+    #tooltip table {
+      border-collapse: collapse;
+      margin-top: 4px;
+    }
+    #tooltip th, #tooltip td {
+      padding: 1px 6px;
+      text-align: left;
+    }
+    #tooltip th {
+      border-bottom: 1px solid rgba(255, 255, 255, 0.4);
+    }
+    #tooltip .num {
+      text-align: right;
+    }
+    #error {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      padding: 10px 14px;
+      background: #d62728;
+      color: #fff;
+      border-radius: 4px;
+      font-size: 14px;
+      z-index: 20;
+    }
+    #loading {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 255, 255, 0.92);
+      z-index: 30;
+      font-size: 15px;
+      color: #333;
+      gap: 16px;
+    }
+    #loading .spinner {
+      width: 40px;
+      height: 40px;
+      border: 4px solid #e0e0e0;
+      border-top-color: #2ca02c;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    #loading .progress-bar {
+      width: 280px;
+      height: 6px;
+      background: #e0e0e0;
+      border-radius: 3px;
+      overflow: hidden;
+      display: none;
+    }
+    #loading .progress-bar .fill {
+      height: 100%;
+      width: 0%;
+      background: #2ca02c;
+      border-radius: 3px;
+      transition: width 0.2s ease;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="tooltip"></div>
+  <div id="error" hidden></div>
+  <div id="loading">
+    <div class="spinner"></div>
+    <div class="progress-bar"><div class="fill"></div></div>
+    <div id="loading-text">Parsing access log&hellip;</div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/ol@10.3.1/dist/ol.js"></script>
+  <script>
+    'use strict';
+
+    // If the CDN script failed to load, show the error instead of spinning forever.
+    if (typeof ol === 'undefined') {
+      const box = document.getElementById('error');
+      box.textContent = 'Failed to load OpenLayers from the CDN. Check the internet connection and reload.';
+      box.hidden = false;
+      document.getElementById('loading').style.display = 'none';
+      throw new Error('OpenLayers (ol) is not defined');
+    }
+
+    // SSE payloads are compact arrays; success = 2xx, failed = the rest.
+    const SERVER_FIELDS = ['lon', 'lat'];
+    const CONNECTION_FIELDS = ['lon', 'lat', 'domain', 'success', 'failed'];
+
+    const parseRow = (row, fields) => {
+      if (!Array.isArray(row) || row.length !== fields.length) {
+        throw new Error('invalid row, expected [' + fields.join(', ') + ']');
+      }
+      return Object.fromEntries(fields.map((field, i) => [field, row[i]]));
+    };
+
+    const parseData = (data) => {
+      if (!Array.isArray(data.connections)) {
+        throw new Error('expected a "connections" array');
+      }
+      return {
+        server: parseRow(data.server, SERVER_FIELDS),
+        connections: data.connections.map((row) => parseRow(row, CONNECTION_FIELDS))
+      };
+    };
+
+    const setError = (message) => {
+      const box = document.getElementById('error');
+      box.textContent = message;
+      box.hidden = !message;
+    };
+
+    // Quadratic-bezier arc in mercator space; liftFactor sets the curvature
+    // (connections sharing endpoints get different factors so arcs stay apart).
+    const arcCoordinates = (fromLonLat, toLonLat, liftFactor = 0.25) => {
+      const from = ol.proj.fromLonLat(fromLonLat);
+      const to = ol.proj.fromLonLat(toLonLat);
+      const dx = to[0] - from[0];
+      const dy = to[1] - from[1];
+      // Planar length in mercator units (ol.sphere.getLength() would return meters).
+      const dist = new ol.geom.LineString([from, to]).getLength();
+      const lift = dist * liftFactor;
+      const nx = -dy / (dist || 1);
+      const ny = dx / (dist || 1);
+      const mid = [(from[0] + to[0]) / 2 + nx * lift, (from[1] + to[1]) / 2 + ny * lift];
+      const coords = [];
+      for (let i = 0; i <= 32; i++) {
+        const t = i / 32;
+        const a = (1 - t) * (1 - t);
+        const b = 2 * (1 - t) * t;
+        const c = t * t;
+        coords.push([
+          a * from[0] + b * mid[0] + c * to[0],
+          a * from[1] + b * mid[1] + c * to[1]
+        ]);
+      }
+      return coords;
+    };
+
+    // RAG by failure ratio: <10% green, <33% orange, else red.
+    const categoryOf = (success, failed) => {
+      const total = success + failed;
+      if (total === 0) return 'green';
+      const ratio = failed / total;
+      if (ratio < 0.10) return 'green';
+      if (ratio < 0.33) return 'orange';
+      return 'red';
+    };
+
+    const CATEGORY_COLORS = {
+      green: '#2ca02c',
+      orange: '#ff7f0e',
+      red: '#d62728'
+    };
+
+    // Per-domain breakdown, sorted by domain, for the tooltip tables.
+    const domainBreakdown = (rows) => {
+      return rows
+        .map((c) => ({ domain: c.domain, success: c.success, failed: c.failed }))
+        .sort((a, b) => a.domain.localeCompare(b.domain));
+    };
+
+    const createConnectionFeature = (server, coord, outcome, count, liftFactor) => {
+      return new ol.Feature({
+        geometry: new ol.geom.LineString(
+          arcCoordinates([server.lon, server.lat], [coord.lon, coord.lat], liftFactor)
+        ),
+        kind: 'connection',
+        outcome: outcome,
+        count: count,
+        domains: domainBreakdown(coord.rows)
+      });
+    };
+
+    const createClientFeature = (coord, success, failed) => {
+      return new ol.Feature({
+        geometry: new ol.geom.Point(ol.proj.fromLonLat([coord.lon, coord.lat])),
+        kind: 'client',
+        success: success,
+        failed: failed,
+        domains: domainBreakdown(coord.rows)
+      });
+    };
+
+    const buildFeatures = (server, connections) => {
+      // One RAG point and up to two arcs per client coordinate.
+      const byCoord = new Map();
+      connections.forEach((c) => {
+        const key = c.lon + ',' + c.lat;
+        if (!byCoord.has(key)) {
+          byCoord.set(key, { lon: c.lon, lat: c.lat, rows: [] });
+        }
+        byCoord.get(key).rows.push(c);
+      });
+
+      const features = [new ol.Feature({
+        geometry: new ol.geom.Point(ol.proj.fromLonLat([server.lon, server.lat])),
+        kind: 'server'
+      })];
+      byCoord.forEach((coord) => {
+        const success = coord.rows.reduce((sum, c) => sum + c.success, 0);
+        const failed = coord.rows.reduce((sum, c) => sum + c.failed, 0);
+        features.push(createClientFeature(coord, success, failed));
+
+        const outcomes = [['success', success], ['failed', failed]]
+          .filter(([, count]) => count > 0);
+        outcomes.forEach(([outcome, count], lane) => {
+          const liftFactor = 0.25 + (lane - (outcomes.length - 1) / 2) * 0.25;
+          features.push(createConnectionFeature(server, coord, outcome, count, liftFactor));
+        });
+      });
+      return features;
+    };
+
+    const serverStyle = new ol.style.Style({
+      image: new ol.style.Circle({
+        radius: 6,
+        fill: new ol.style.Fill({ color: '#000000' })
+      })
+    });
+
+    const clientStyle = (feature) => {
+      const total = feature.get('success') + feature.get('failed');
+      return new ol.style.Style({
+        image: new ol.style.Circle({
+          radius: 5 + Math.min(12, Math.sqrt(total) / 3),
+          fill: new ol.style.Fill({
+            color: CATEGORY_COLORS[categoryOf(feature.get('success'), feature.get('failed'))]
+          }),
+          stroke: new ol.style.Stroke({ color: '#ffffff', width: 1.5 })
+        })
+      });
+    };
+
+    const connectionStyle = (feature) => {
+      const count = feature.get('count');
+      const color = feature.get('outcome') === 'success' ? CATEGORY_COLORS.green : CATEGORY_COLORS.red;
+      return new ol.style.Style({
+        stroke: new ol.style.Stroke({
+          color: color,
+          width: 1.5 + Math.min(6, Math.sqrt(count) / 8)
+        })
+      });
+    };
+
+    const featureStyle = (feature) => {
+      switch (feature.get('kind')) {
+        case 'server':
+          return serverStyle;
+        case 'client':
+          return clientStyle(feature);
+        default:
+          return connectionStyle(feature);
+      }
+    };
+
+    const createMap = (layer, server) => {
+      const map = new ol.Map({
+        target: 'map',
+        layers: [
+          new ol.layer.Tile({
+            source: new ol.source.OSM()
+          })
+        ],
+        view: new ol.View({
+          center: ol.proj.fromLonLat([server.lon, server.lat]),
+          zoom: 2
+        })
+      });
+      map.addLayer(layer);
+      return map;
+    };
+
+    // Replace all features; fit the view only on the first snapshot.
+    const applyData = (map, layer, data, fitView) => {
+      const source = layer.getSource();
+      source.clear();
+      source.addFeatures(buildFeatures(data.server, data.connections));
+      if (fitView) {
+        const extent = source.getExtent();
+        if (!ol.extent.isEmpty(extent)) {
+          map.getView().fit(extent, {
+            padding: [60, 60, 60, 60],
+            maxZoom: 5,
+            duration: 0
+          });
+        }
+      }
+    };
+
+    // Relative URL so it works under a path prefix (e.g. /proxy/8081/).
+    // Events: "progress" = {current, total} during the initial parse,
+    // "message" (default) = full data snapshot.
+    const SSE_URL = 'api/events';
+
+    // textContent only — log data is untrusted, never innerHTML.
+    const el = (tag, text, className) => {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    };
+
+    const domainTable = (domains) => {
+      const table = el('table');
+      const addRow = (tag, cells, classes) => {
+        const tr = el('tr');
+        cells.forEach((text, i) => tr.appendChild(el(tag, text, classes[i])));
+        table.appendChild(tr);
+      };
+      addRow('th', ['domain', 'success', 'failed'], ['', 'num', 'num']);
+      domains.forEach((d) => addRow('td', [d.domain, d.success, d.failed], ['', 'ok num', 'fail num']));
+      return table;
+    };
+
+    const setupTooltip = (map, layer) => {
+      const tooltip = document.getElementById('tooltip');
+
+      map.on('pointermove', (evt) => {
+        const feature = map.forEachFeatureAtPixel(evt.pixel, (f) => f, {
+          layerFilter: (l) => l === layer,
+          hitTolerance: 5
+        });
+
+        const show = feature && feature.get('kind') !== 'server';
+        tooltip.style.display = show ? 'block' : 'none';
+        if (!show) return;
+
+        tooltip.replaceChildren(domainTable(feature.get('domains')));
+        tooltip.style.left = (evt.pixel[0] + 14) + 'px';
+        tooltip.style.top = (evt.pixel[1] + 14) + 'px';
+      });
+
+      map.getViewport().addEventListener('pointerleave', () => {
+        tooltip.style.display = 'none';
+      });
+    };
+
+    // The first SSE message creates the map; later ones update it in place.
+    const init = () => {
+      const layer = new ol.layer.Vector({
+        source: new ol.source.Vector(),
+        style: featureStyle
+      });
+
+      const loading = document.getElementById('loading');
+      const loadingText = document.getElementById('loading-text');
+      const progressBar = loading.querySelector('.progress-bar');
+      const progressFill = loading.querySelector('.progress-bar .fill');
+      let map = null;
+
+      const events = new EventSource(SSE_URL);
+      events.onopen = () => setError('');
+
+      events.addEventListener('progress', (event) => {
+        try {
+          const { current, total } = JSON.parse(event.data);
+          const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
+          loadingText.textContent = `Parsing access log… ${current.toLocaleString()} / ${total.toLocaleString()} lines`;
+          progressBar.style.display = 'block';
+          progressFill.style.width = pct + '%';
+        } catch {
+          // Ignore malformed progress events.
+        }
+      });
+
+      events.onmessage = (event) => {
+        try {
+          const data = parseData(JSON.parse(event.data));
+          if (map === null) {
+            map = createMap(layer, data.server);
+            applyData(map, layer, data, true);
+            setupTooltip(map, layer);
+            loading.style.display = 'none';
+          } else {
+            applyData(map, layer, data, false);
+          }
+        } catch (err) {
+          setError('invalid SSE event: ' + err.message);
+        }
+      };
+      events.onerror = () => {
+        // EventSource auto-retries; onopen clears the banner again.
+        if (map === null) {
+          setError('Could not connect to the event stream yet — retrying. Is the backend running?');
+        } else {
+          setError('event stream interrupted, reconnecting ...');
+        }
+      };
+    };
+
+    init();
+  </script>
+</body>
+</html>

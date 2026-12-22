@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Access log to geomap backend.
+
+Parses Caddy JSON access logs, geocodes client IPs using MaxMind GeoLite2,
+aggregates connections by (lon, lat, domain), and serves:
+
+  GET /            -> index.html (static frontend)
+  GET /api/events  -> SSE stream: progress events during initial parse,
+                      then snapshots on log changes
+
+The server does zero work until the first SSE request: GeoIP database
+loading, DNS resolution, and log parsing all happen lazily on first
+client connection.
+
+Configuration via environment variables:
+  LOG_FILE          Path to the Caddy JSON access log (default: /logs/access.log)
+  GEOIP_DIR         Directory containing GeoLite2 .mmdb files (default: /data)
+  WWW_DIR           Directory containing static frontend files (default: /www)
+  SERVER_DOMAIN_NAME  DNS name of this server; resolved and geocoded for the map marker
+  POLL_INTERVAL     Seconds between log file checks (default: 2.0)
+  HTTP_PORT         Port to listen on (default: 8080)
+"""
+
+import asyncio
+import json
+import logging
+import os
+import socket
+from collections import defaultdict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Optional
+
+import geoip2.database
+from aiohttp import web
+
+LOG_FILE = Path(os.getenv("LOG_FILE", "/logs/access.log"))
+GEOIP_DIR = Path(os.getenv("GEOIP_DIR", "/geoip"))
+WWW_DIR = Path(os.getenv("WWW_DIR", "/www"))
+SERVER_DOMAIN_NAME = os.getenv("SERVER_DOMAIN_NAME", "")
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2.0"))
+HTTP_PORT = int(os.getenv("HTTP_PORT", "8080"))
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("accesslog2geomap")
+
+
+class GeoIPReader:
+    """MaxMind GeoLite2 City lookup with a simple cache."""
+
+    def __init__(self, data_dir: Path, cache_size: int = 10000):
+        db_path = data_dir / "GeoLite2-City.mmdb"
+        if not db_path.exists():
+            raise FileNotFoundError(f"GeoIP database not found: {db_path}")
+        self._reader = geoip2.database.Reader(str(db_path))
+        self._cache: dict[str, Optional[tuple[float, float]]] = {}
+        self._cache_size = cache_size
+        log.info("Loaded GeoIP database: %s", db_path)
+
+    def lookup(self, ip: str) -> Optional[tuple[float, float]]:
+        """Return (lon, lat) for an IP, or None if unknown. Cached."""
+        if ip in self._cache:
+            return self._cache[ip]
+        result = None
+        try:
+            r = self._reader.city(ip)
+            if r.location.latitude is not None and r.location.longitude is not None:
+                result = (float(r.location.longitude), float(r.location.latitude))
+        except Exception:
+            pass  # unknown, private, or invalid IP
+        if len(self._cache) >= self._cache_size:
+            self._cache.clear()
+        self._cache[ip] = result
+        return result
+
+
+def parse_log_line(line: str) -> Optional[dict]:
+    """Parse a Caddy JSON log line. Returns None on failure."""
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if entry.get("msg") != "handled request":
+        return None
+    req = entry.get("request", {})
+    client_ip = req.get("client_ip") or req.get("remote_ip")
+    host = req.get("host", "")
+    if not client_ip or not host:
+        return None
+    return {"client_ip": client_ip, "host": host, "status": entry.get("status", 0)}
+
+
+class ConnectionAggregator:
+    """Aggregates requests by (lon, lat, domain) with success/failed counts.
+
+    Success = 2xx, failed = everything else. No locks needed: these
+    methods never await, so they are atomic on the single-threaded loop.
+    """
+
+    def __init__(self, geoip: GeoIPReader, server_lon: float, server_lat: float):
+        self._geoip = geoip
+        self._server_lon = server_lon
+        self._server_lat = server_lat
+        self._counts: dict[tuple[float, float, str], list[int]] = defaultdict(lambda: [0, 0])
+
+    def add_entry(self, entry: dict) -> bool:
+        coords = self._geoip.lookup(entry["client_ip"])
+        if coords is None:
+            return False
+        lon, lat = round(coords[0], 2), round(coords[1], 2)
+        key = (lon, lat, entry["host"])
+        if 200 <= entry["status"] < 300:
+            self._counts[key][0] += 1
+        else:
+            self._counts[key][1] += 1
+        return True
+
+    def clear(self) -> None:
+        self._counts.clear()
+
+    def snapshot(self) -> dict:
+        connections = [
+            [lon, lat, domain, c[0], c[1]]
+            for (lon, lat, domain), c in sorted(self._counts.items())
+        ]
+        return {"server": [self._server_lon, self._server_lat], "connections": connections}
+
+
+def count_lines(path: Path) -> int:
+    count = 0
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            count += chunk.count(b"\n")
+    return count
+
+
+class LogWatcher:
+    """Tails the access log, feeding new lines to the aggregator.
+
+    The first poll does a full parse with progress callbacks; later polls
+    are incremental and silent. Progress is skipped for small files.
+    """
+
+    PROGRESS_MIN_LINES = 200  # below this, skip progress events
+
+    def __init__(
+        self,
+        log_file: Path,
+        aggregator: ConnectionAggregator,
+        on_update: Callable[[], None],
+        on_progress: Callable[[int, int], None],
+        initial_parse_done: asyncio.Event,
+    ):
+        self._log_file = log_file
+        self._aggregator = aggregator
+        self._on_update = on_update
+        self._on_progress = on_progress
+        self._initial_parse_done = initial_parse_done
+        self._offset = 0
+        self._running = False
+
+    async def run(self) -> None:
+        self._running = True
+        log.info("Watching log file: %s", self._log_file)
+        while self._running:
+            try:
+                await self._poll()
+            except Exception as e:
+                log.error("Error polling log file: %s", e)
+            await asyncio.sleep(POLL_INTERVAL)
+
+    async def _poll(self) -> None:
+        initial = not self._initial_parse_done.is_set()
+
+        if not self._log_file.exists():
+            # Still finish the initial parse so clients get a snapshot
+            # instead of hanging on the spinner.
+            if initial:
+                self._initial_parse_done.set()
+                self._on_update()
+            return
+
+        size = self._log_file.stat().st_size
+        if size < self._offset:
+            # Log rotated: clear counts so re-read lines aren't double-counted.
+            log.info("Log rotated, reloading from start")
+            self._aggregator.clear()
+            self._offset = 0
+
+        total = count_lines(self._log_file) if initial else 0
+        report_progress = initial and total >= self.PROGRESS_MIN_LINES
+        progress_every = total // 20 if report_progress else 0  # ~20 reports
+
+        changed = False
+        current = 0
+        if size > self._offset:
+            # Only complete (newline-terminated) lines are consumed; a
+            # partial last line is re-read on the next poll.
+            with open(self._log_file, "rb") as f:
+                f.seek(self._offset)
+                for raw in f:
+                    if not raw.endswith(b"\n"):
+                        break
+                    self._offset += len(raw)
+                    current += 1
+                    entry = parse_log_line(raw.decode("utf-8", errors="replace"))
+                    if entry and self._aggregator.add_entry(entry):
+                        changed = True
+                    if report_progress and current % progress_every == 0:
+                        self._on_progress(current, total)
+                    # Yield periodically so SSE handler queues can drain.
+                    if current % 500 == 0:
+                        await asyncio.sleep(0)
+
+        if initial:
+            if report_progress:
+                self._on_progress(current, total)
+            self._initial_parse_done.set()
+            log.info("Initial parse complete: %d lines.", current)
+            self._on_update()  # even if empty, so clients can render
+        elif changed:
+            self._on_update()
+
+    def stop(self) -> None:
+        self._running = False
+
+
+class SSEBroadcaster:
+    """Manages SSE client queues and broadcasts snapshots."""
+
+    def __init__(self):
+        self._queues: set[asyncio.Queue] = set()
+
+    def add_client(self) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=50)
+        self._queues.add(queue)
+        log.info("SSE client connected (%d total)", len(self._queues))
+        return queue
+
+    def remove_client(self, queue: asyncio.Queue) -> None:
+        self._queues.discard(queue)
+        log.info("SSE client disconnected (%d total)", len(self._queues))
+
+    def broadcast(self, data: dict, event: str = "message") -> None:
+        """Send to all clients. `event` sets the SSE event type."""
+        prefix = "" if event == "message" else f"event: {event}\n"
+        message = f"{prefix}data: {json.dumps(data)}\n\n"
+        for queue in list(self._queues):
+            try:
+                queue.put_nowait(message)
+            except asyncio.QueueFull:
+                log.warning("SSE client queue full, skipping")
+
+
+async def handle_events(request: web.Request) -> web.StreamResponse:
+    """SSE endpoint. First connection triggers full initialization.
+
+    Clients connecting during the initial parse receive `progress` events,
+    then a snapshot when done. Clients connecting after the initial parse
+    get an immediate snapshot, then live updates.
+    """
+    app = request.app
+    rt = app["runtime"]
+
+    # First request creates core state; blocking I/O (mmdb open, DNS) runs
+    # in an executor, guarded by a lock so it happens exactly once.
+    if not rt["initialized"]:
+        async with rt["init_lock"]:
+            if not rt["initialized"]:
+                loop = asyncio.get_running_loop()
+                try:
+                    geoip = await loop.run_in_executor(None, GeoIPReader, GEOIP_DIR)
+                    server_lon, server_lat = await loop.run_in_executor(
+                        None, resolve_server_coords, geoip, SERVER_DOMAIN_NAME
+                    )
+                except Exception as e:
+                    log.error("Initialization failed: %s", e)
+                    return web.Response(
+                        status=500,
+                        text=f"initialization failed: {e}\n",
+                        content_type="text/plain",
+                    )
+                rt["aggregator"] = ConnectionAggregator(geoip, server_lon, server_lat)
+                rt["broadcaster"] = SSEBroadcaster()
+                rt["initialized"] = True
+                log.info("Core state initialized (GeoIP, aggregator, broadcaster).")
+
+    aggregator: ConnectionAggregator = rt["aggregator"]
+    broadcaster: SSEBroadcaster = rt["broadcaster"]
+
+    # no-transform stops compressing proxies (e.g. code-server /proxy/)
+    # from holding small SSE frames in a gzip buffer.
+    response = web.StreamResponse(headers={
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    })
+    await response.prepare(request)
+
+    # Register the client before starting the watcher so it misses no broadcast.
+    queue = broadcaster.add_client()
+
+    # Start the log watcher on first connection.
+    if rt["watcher_task"] is None:
+        initial_parse_done = asyncio.Event()
+        rt["initial_parse_done"] = initial_parse_done
+
+        def on_update():
+            broadcaster.broadcast(aggregator.snapshot())
+
+        def on_progress(current: int, total: int):
+            broadcaster.broadcast({"current": current, "total": total}, event="progress")
+
+        watcher = LogWatcher(LOG_FILE, aggregator, on_update, on_progress, initial_parse_done)
+        rt["watcher"] = watcher
+        rt["watcher_task"] = asyncio.create_task(watcher.run())
+        log.info("Log watcher started (first request).")
+
+    # Immediate snapshot if the parse is done, then queued updates.
+    try:
+        if rt["initial_parse_done"].is_set():
+            await response.write(f"data: {json.dumps(aggregator.snapshot())}\n\n".encode())
+        while True:
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=30.0)
+                await response.write(msg.encode())
+            except asyncio.TimeoutError:
+                await response.write(b": keepalive\n\n")
+    except ConnectionResetError:
+        pass
+    finally:
+        broadcaster.remove_client(queue)
+
+    return response
+
+
+def resolve_server_coords(geoip: GeoIPReader, domain: str) -> tuple[float, float]:
+    """Resolve domain to IP, then geocode to (lon, lat)."""
+    if not domain:
+        raise RuntimeError("SERVER_DOMAIN_NAME is not set")
+    try:
+        ip = socket.gethostbyname(domain)
+    except socket.gaierror as e:
+        raise RuntimeError(f"Cannot resolve {domain}: {e}") from e
+    coords = geoip.lookup(ip)
+    if coords is None:
+        raise RuntimeError(f"Cannot geocode server IP {ip}")
+    log.info("Server %s -> %s -> %.4f, %.4f", domain, ip, coords[0], coords[1])
+    return coords
+
+
+async def on_cleanup(app: web.Application) -> None:
+    rt = app["runtime"]
+    if rt["watcher"]:
+        rt["watcher"].stop()
+    if rt["watcher_task"]:
+        rt["watcher_task"].cancel()
+        try:
+            await rt["watcher_task"]
+        except asyncio.CancelledError:
+            pass
+
+
+def main() -> None:
+    app = web.Application()
+    # Populated lazily on the first request.
+    app["runtime"] = {
+        "initialized": False,
+        "aggregator": None,
+        "broadcaster": None,
+        "watcher": None,
+        "watcher_task": None,
+        "initial_parse_done": None,
+        "init_lock": asyncio.Lock(),
+    }
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/", lambda r: web.FileResponse(WWW_DIR / "index.html"))
+    app.router.add_get("/api/events", handle_events)
+    app.router.add_static("/", WWW_DIR, show_index=False)
+
+    log.info("Listening on :%d (log=%s, geoip=%s, domain=%s)",
+             HTTP_PORT, LOG_FILE, GEOIP_DIR, SERVER_DOMAIN_NAME or "(not set)")
+    web.run_app(app, host="0.0.0.0", port=HTTP_PORT, print=None)
+
+
+if __name__ == "__main__":
+    main()
