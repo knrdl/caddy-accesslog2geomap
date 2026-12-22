@@ -27,6 +27,7 @@ services:
   app:
     image: ghcr.io/knrdl/caddy-accesslog2geomap:edge
     restart: always
+    hostname: caddy-accesslog2geomap
     environment:
       - LOG_FILE=/logs/access.log
       - SERVER_DOMAIN_NAME=example.org  # external DNS name for server location
