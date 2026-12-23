@@ -35,7 +35,7 @@ import geoip2.database
 from aiohttp import web
 
 LOG_FILE = Path(os.getenv("LOG_FILE", "/logs/access.log"))
-GEOIP_DIR = Path(os.getenv("GEOIP_DIR", "/data"))
+GEOIP_DIR = Path(os.getenv("GEOIP_DIR", "/geoip"))
 WWW_DIR = Path(os.getenv("WWW_DIR", "/www"))
 SERVER_DOMAIN_NAME = os.getenv("SERVER_DOMAIN_NAME", "")
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2.0"))
