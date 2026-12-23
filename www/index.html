@@ -78,6 +78,33 @@
       gap: 6px;
       cursor: pointer;
     }
+    #controls button {
+      display: block;
+      margin-top: 6px;
+      padding: 3px 10px;
+      font-family: inherit;
+      font-size: 12px;
+      color: #333;
+      background: #fff;
+      border: 1px solid #bbb;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease,
+                  color 0.15s ease, transform 0.05s ease;
+    }
+    #controls button:hover {
+      background: #f0f0f0;
+      border-color: #888;
+    }
+    #controls button:active {
+      background: #e2e2e2;
+      transform: translateY(1px);
+    }
+    #controls button.cleared {
+      background: #2ca02c;
+      border-color: #2ca02c;
+      color: #fff;
+    }
     #stats {
       margin-top: 4px;
       color: #555;
@@ -134,6 +161,7 @@
   <div id="error" hidden></div>
   <div id="controls">
     <label><input type="checkbox" id="toggle-connections" checked> connection lines</label>
+    <button id="reset-view" type="button" title="Clear the map; only new connections are shown from now on">reset view</button>
     <div id="stats"></div>
   </div>
   <div id="loading">
@@ -168,7 +196,9 @@
       return Object.fromEntries(fields.map((field, i) => [field, row[i]]));
     };
 
-    const parseData = (data) => {
+    // The server sends a full "snapshot" on connect (and after the initial
+    // parse / log rotation), then only "delta" rows as the log grows.
+    const parseSnapshot = (data) => {
       if (!Array.isArray(data.connections)) {
         throw new Error('expected a "connections" array');
       }
@@ -181,49 +211,104 @@
       };
     };
 
+    const parseDelta = (data) => {
+      if (!Array.isArray(data.entries)) {
+        throw new Error('expected an "entries" array');
+      }
+      return {
+        entries: data.entries.map((row) => parseRow(row, CONNECTION_FIELDS)),
+        count: typeof data.count === 'number' ? data.count : 0,
+        firstTs: typeof data.first_ts === 'number' ? data.first_ts : null,
+        lastTs: typeof data.last_ts === 'number' ? data.last_ts : null
+      };
+    };
+
+    // Client-side aggregation. rows is keyed by "lon,lat|domain".
+    const rowKey = (r) => r.lon + ',' + r.lat + '|' + r.domain;
+    const state = { server: null, rows: new Map(), firstTs: null, lastTs: null, count: null };
+
+    // A snapshot replaces the whole state.
+    const applySnapshot = (snap) => {
+      state.server = snap.server;
+      state.rows = new Map(snap.connections.map((r) => [rowKey(r), r]));
+      state.firstTs = snap.firstTs;
+      state.lastTs = snap.lastTs;
+      state.count = snap.count;
+    };
+
+    // A delta is merged into the state: counts add up, city info is kept
+    // from the first row that has it.
+    const applyDelta = (delta) => {
+      for (const e of delta.entries) {
+        const key = rowKey(e);
+        const cur = state.rows.get(key);
+        if (cur) {
+          cur.success += e.success;
+          cur.failed += e.failed;
+          if (!cur.city && e.city) {
+            cur.city = e.city;
+            cur.accuracy_radius = e.accuracy_radius;
+          }
+        } else {
+          state.rows.set(key, e);
+        }
+      }
+      state.count = (state.count === null ? 0 : state.count) + delta.count;
+      if (delta.firstTs !== null && (state.firstTs === null || delta.firstTs < state.firstTs)) {
+        state.firstTs = delta.firstTs;
+      }
+      if (delta.lastTs !== null && (state.lastTs === null || delta.lastTs > state.lastTs)) {
+        state.lastTs = delta.lastTs;
+      }
+    };
+
+    const errorBox = document.getElementById('error');
+    const statsBox = document.getElementById('stats');
+
     const setError = (message) => {
-      const box = document.getElementById('error');
-      box.textContent = message;
-      box.hidden = !message;
+      errorBox.textContent = message;
+      errorBox.hidden = !message;
     };
 
     // unix seconds; null = no entries yet
     const fmtTs = (ts) => (ts === null ? '-' : new Date(ts * 1000).toLocaleString());
 
-    // Three lines: count, first ts, last ts. X summed from rows, Y from server.
-    const updateStats = (data) => {
-      const visible = data.connections.reduce((sum, c) => sum + c.success + c.failed, 0);
-      const total = data.count === null ? visible : data.count;
+    // Three lines: count, first ts, last ts, from the aggregated state.
+    const updateStats = () => {
+      let visible = 0;
+      state.rows.forEach((r) => { visible += r.success + r.failed; });
+      const total = state.count === null ? visible : state.count;
       const countText = visible === total
         ? `${visible.toLocaleString()} requests`
         : `${visible.toLocaleString()}/${total.toLocaleString()} requests geocoded`;
-      document.getElementById('stats').textContent =
-        [countText, fmtTs(data.firstTs), fmtTs(data.lastTs)].join('\n');
+      statsBox.textContent =
+        [countText, fmtTs(state.firstTs), fmtTs(state.lastTs)].join('\n');
     };
 
-    // Quadratic-bezier arc in mercator space; liftFactor sets the curvature
-    // (connections sharing endpoints get different factors so arcs stay apart).
-    const arcCoordinates = (fromLonLat, toLonLat, liftFactor = 0.25) => {
-      const from = ol.proj.fromLonLat(fromLonLat);
-      const to = ol.proj.fromLonLat(toLonLat);
+    // Quadratic-bezier arc in mercator space. from/to must already be projected
+    // (ol.proj.fromLonLat) — callers hoist the projection out of the loops.
+    // liftFactor sets the curvature (lanes sharing endpoints get different
+    // factors so the arcs stay apart).
+    const ARC_SEGMENTS = 32;
+    const arcCoordinates = (from, to, liftFactor) => {
       const dx = to[0] - from[0];
       const dy = to[1] - from[1];
       // Planar length in mercator units (ol.sphere.getLength() would return meters).
-      const dist = new ol.geom.LineString([from, to]).getLength();
+      const dist = Math.hypot(dx, dy);
       const lift = dist * liftFactor;
-      const nx = -dy / (dist || 1);
-      const ny = dx / (dist || 1);
-      const mid = [(from[0] + to[0]) / 2 + nx * lift, (from[1] + to[1]) / 2 + ny * lift];
-      const coords = [];
-      for (let i = 0; i <= 32; i++) {
-        const t = i / 32;
+      const inv = 1 / (dist || 1);
+      const midX = (from[0] + to[0]) / 2 - dy * inv * lift;
+      const midY = (from[1] + to[1]) / 2 + dx * inv * lift;
+      const coords = new Array(ARC_SEGMENTS + 1);
+      for (let i = 0; i <= ARC_SEGMENTS; i++) {
+        const t = i / ARC_SEGMENTS;
         const a = (1 - t) * (1 - t);
         const b = 2 * (1 - t) * t;
         const c = t * t;
-        coords.push([
-          a * from[0] + b * mid[0] + c * to[0],
-          a * from[1] + b * mid[1] + c * to[1]
-        ]);
+        coords[i] = [
+          a * from[0] + b * midX + c * to[0],
+          a * from[1] + b * midY + c * to[1]
+        ];
       }
       return coords;
     };
@@ -251,65 +336,125 @@
         .sort((a, b) => a.domain.localeCompare(b.domain));
     };
 
-    const createConnectionFeature = (server, coord, outcome, count, liftFactor) => {
-      return new ol.Feature({
-        geometry: new ol.geom.LineString(
-          arcCoordinates([server.lon, server.lat], [coord.lon, coord.lat], liftFactor)
-        ),
-        kind: 'connection',
-        outcome: outcome,
-        count: count,
-        city: coord.city || null,
-        radius: coord.radius,
-        domains: domainBreakdown(coord.rows)
-      });
-    };
+    // Persistent feature index across SSE snapshots: coordKey -> { toXY, client, conns }.
+    // Arc geometries depend only on the endpoints and the lane count, so repeat
+    // snapshots update properties in place instead of rebuilding every feature.
+    const featureIndex = new Map();
+    let serverFeature = null;
+    let serverXY = null;
 
-    const createClientFeature = (coord, success, failed) => {
-      return new ol.Feature({
-        geometry: new ol.geom.Point(ol.proj.fromLonLat([coord.lon, coord.lat])),
-        kind: 'client',
-        success: success,
-        failed: failed,
-        city: coord.city || null,
-        radius: coord.radius,
-        domains: domainBreakdown(coord.rows)
-      });
-    };
-
-    const buildFeatures = (server, connections) => {
-      // One RAG point and up to two arcs per client coordinate.
+    // Aggregate rows per client coordinate (one RAG point + up to two arcs per coord).
+    const aggregateByCoord = (connections) => {
       const byCoord = new Map();
       connections.forEach((c) => {
         const key = c.lon + ',' + c.lat;
-        if (!byCoord.has(key)) {
-          byCoord.set(key, { lon: c.lon, lat: c.lat, city: null, radius: null, rows: [] });
+        let coord = byCoord.get(key);
+        if (!coord) {
+          coord = { lon: c.lon, lat: c.lat, city: null, radius: null, rows: [] };
+          byCoord.set(key, coord);
         }
-        const coord = byCoord.get(key);
         if (!coord.city && c.city) {
           coord.city = c.city;
           coord.radius = typeof c.accuracy_radius === 'number' ? c.accuracy_radius : null;
         }
         coord.rows.push(c);
       });
+      return byCoord;
+    };
 
-      const features = [new ol.Feature({
-        geometry: new ol.geom.Point(ol.proj.fromLonLat([server.lon, server.lat])),
-        kind: 'server'
-      })];
-      byCoord.forEach((coord) => {
+    // Add/update/remove features so the source matches the snapshot.
+    const syncFeatures = (source, server, connections) => {
+      if (!serverFeature) {
+        serverXY = ol.proj.fromLonLat([server.lon, server.lat]);
+        serverFeature = new ol.Feature({
+          geometry: new ol.geom.Point(serverXY),
+          kind: 'server'
+        });
+        source.addFeature(serverFeature);
+      }
+
+      const byCoord = aggregateByCoord(connections);
+      const seen = new Set();
+
+      byCoord.forEach((coord, key) => {
+        seen.add(key);
         const success = coord.rows.reduce((sum, c) => sum + c.success, 0);
         const failed = coord.rows.reduce((sum, c) => sum + c.failed, 0);
-        features.push(createClientFeature(coord, success, failed));
+        // Computed once per coord and shared by the point and both arcs.
+        const domains = domainBreakdown(coord.rows);
 
+        let entry = featureIndex.get(key);
+        if (!entry) {
+          entry = { toXY: ol.proj.fromLonLat([coord.lon, coord.lat]), client: null, conns: new Map() };
+          entry.client = new ol.Feature({
+            geometry: new ol.geom.Point(entry.toXY),
+            kind: 'client'
+          });
+          source.addFeature(entry.client);
+          featureIndex.set(key, entry);
+        }
+
+        entry.client.set('success', success);
+        entry.client.set('failed', failed);
+        entry.client.set('city', coord.city || null);
+        entry.client.set('radius', coord.radius);
+        entry.client.set('domains', domains);
+        entry.client.changed();
+
+        // Up to two arcs (success/failed). The lift factor depends on the lane
+        // count, so an arc's geometry is rebuilt only when that count changes.
         const outcomes = [['success', success], ['failed', failed]]
           .filter(([, count]) => count > 0);
+        const wanted = new Set();
         outcomes.forEach(([outcome, count], lane) => {
+          wanted.add(outcome);
           const liftFactor = 0.25 + (lane - (outcomes.length - 1) / 2) * 0.25;
-          features.push(createConnectionFeature(server, coord, outcome, count, liftFactor));
+          let conn = entry.conns.get(outcome);
+          if (!conn) {
+            conn = new ol.Feature({
+              geometry: new ol.geom.LineString(arcCoordinates(serverXY, entry.toXY, liftFactor)),
+              kind: 'connection',
+              outcome: outcome
+            });
+            entry.conns.set(outcome, conn);
+            source.addFeature(conn);
+          } else if (conn.get('liftFactor') !== liftFactor) {
+            conn.setGeometry(new ol.geom.LineString(arcCoordinates(serverXY, entry.toXY, liftFactor)));
+          }
+          conn.set('liftFactor', liftFactor);
+          conn.set('count', count);
+          conn.set('domains', domains);
+          conn.changed();
+        });
+
+        entry.conns.forEach((conn, outcome) => {
+          if (!wanted.has(outcome)) {
+            source.removeFeature(conn);
+            entry.conns.delete(outcome);
+          }
         });
       });
-      return features;
+
+      // Drop coordinates that disappeared from the snapshot.
+      featureIndex.forEach((entry, key) => {
+        if (!seen.has(key)) {
+          source.removeFeature(entry.client);
+          entry.conns.forEach((conn) => source.removeFeature(conn));
+          featureIndex.delete(key);
+        }
+      });
+    };
+
+    // The style function runs for every feature on every render frame, so Style
+    // objects are cached per quantized size/color instead of being rebuilt.
+    const styleCache = new Map();
+    const cachedStyle = (key, build) => {
+      let style = styleCache.get(key);
+      if (!style) {
+        style = build();
+        styleCache.set(key, style);
+      }
+      return style;
     };
 
     const serverStyle = new ol.style.Style({
@@ -319,32 +464,39 @@
       })
     });
 
+    // Sizes are quantized to 0.5px: the cache stays small while the sqrt
+    // scaling of radius/width is preserved.
     const clientStyle = (feature) => {
-      const total = feature.get('success') + feature.get('failed');
-      return new ol.style.Style({
+      const success = feature.get('success');
+      const failed = feature.get('failed');
+      const category = categoryOf(success, failed);
+      const radius = Math.round((5 + Math.min(12, Math.sqrt(success + failed) / 3)) * 2) / 2;
+      return cachedStyle('client:' + category + ':' + radius, () => new ol.style.Style({
         image: new ol.style.Circle({
-          radius: 5 + Math.min(12, Math.sqrt(total) / 3),
-          fill: new ol.style.Fill({
-            color: CATEGORY_COLORS[categoryOf(feature.get('success'), feature.get('failed'))]
-          }),
+          radius: radius,
+          fill: new ol.style.Fill({ color: CATEGORY_COLORS[category] }),
           stroke: new ol.style.Stroke({ color: '#ffffff', width: 1.5 })
         })
-      });
+      }));
     };
 
     const connectionStyle = (feature) => {
-      const count = feature.get('count');
-      const color = feature.get('outcome') === 'success' ? CATEGORY_COLORS.green : CATEGORY_COLORS.red;
-      return new ol.style.Style({
+      const outcome = feature.get('outcome');
+      const width = Math.round((1.5 + Math.min(6, Math.sqrt(feature.get('count')) / 8)) * 2) / 2;
+      return cachedStyle('conn:' + outcome + ':' + width, () => new ol.style.Style({
         stroke: new ol.style.Stroke({
-          color: color,
-          width: 1.5 + Math.min(6, Math.sqrt(count) / 8)
+          color: outcome === 'success' ? CATEGORY_COLORS.green : CATEGORY_COLORS.red,
+          width: width
         })
-      });
+      }));
     };
 
     // Connection lines toggle, default on.
     let showConnections = true;
+
+    // Currently hovered feature; reset on every data update so the tooltip
+    // picks up fresh numbers on the next pointermove.
+    let hoveredFeature = null;
 
     const featureStyle = (feature) => {
       const kind = feature.get('kind');
@@ -377,11 +529,11 @@
       return map;
     };
 
-    // Replace all features; fit the view only on the first snapshot.
-    const applyData = (map, layer, data, fitView) => {
+    // Sync features with the aggregated state; fit the view only on the first one.
+    const applyData = (map, layer, fitView) => {
       const source = layer.getSource();
-      source.clear();
-      source.addFeatures(buildFeatures(data.server, data.connections));
+      syncFeatures(source, state.server, [...state.rows.values()]);
+      hoveredFeature = null; // tooltip rebuilds with fresh data on next pointermove
       if (fitView) {
         const extent = source.getExtent();
         if (!ol.extent.isEmpty(extent)) {
@@ -396,7 +548,8 @@
 
     // Relative URL so it works under a path prefix (e.g. /proxy/8081/).
     // Events: "progress" = {current, total} during the initial parse,
-    // "message" (default) = full data snapshot.
+    // "snapshot" = full state (on connect / after parse / after rotation),
+    // "delta" = incremental rows as the log grows.
     const SSE_URL = 'api/events';
 
     // textContent only — log data is untrusted, never innerHTML.
@@ -429,28 +582,36 @@
         });
 
         const show = feature && feature.get('kind') !== 'server';
-        tooltip.style.display = show ? 'block' : 'none';
-        if (!show) return;
+        // Rebuild the tooltip content only when the hovered feature changes;
+        // otherwise just move the box.
+        if (feature !== hoveredFeature) {
+          hoveredFeature = feature;
+          tooltip.style.display = show ? 'block' : 'none';
+          if (!show) return;
 
-        // City label only on the location dots, not on the connection lines.
-        const parts = [];
-        if (feature.get('kind') === 'client') {
-          const city = feature.get('city') || '-';
-          const radius = feature.get('radius');
-          parts.push(el('div', radius ? `${city} (~${radius} km)` : city, 'city'));
+          // City label only on the location dots, not on the connection lines.
+          const parts = [];
+          if (feature.get('kind') === 'client') {
+            const city = feature.get('city') || '-';
+            const radius = feature.get('radius');
+            parts.push(el('div', radius ? `${city} (~${radius} km)` : city, 'city'));
+          }
+          parts.push(domainTable(feature.get('domains')));
+          tooltip.replaceChildren(...parts);
         }
-        parts.push(domainTable(feature.get('domains')));
-        tooltip.replaceChildren(...parts);
-        tooltip.style.left = (evt.pixel[0] + 14) + 'px';
-        tooltip.style.top = (evt.pixel[1] + 14) + 'px';
+        if (show) {
+          tooltip.style.left = (evt.pixel[0] + 14) + 'px';
+          tooltip.style.top = (evt.pixel[1] + 14) + 'px';
+        }
       });
 
       map.getViewport().addEventListener('pointerleave', () => {
+        hoveredFeature = null;
         tooltip.style.display = 'none';
       });
     };
 
-    // The first SSE message creates the map; later ones update it in place.
+    // The first snapshot creates the map; deltas and later snapshots update it.
     const init = () => {
       const layer = new ol.layer.Vector({
         source: new ol.source.Vector(),
@@ -463,6 +624,32 @@
         layer.changed(); // re-render with new visibility
       });
 
+      // "Reset view": drop the aggregated state so only connections arriving
+      // after this point are shown. A later snapshot still replaces everything.
+      const resetBtn = document.getElementById('reset-view');
+      let resetTimer = 0;
+      const resetView = () => {
+        state.rows.clear();
+        state.count = 0;
+        state.firstTs = null;
+        state.lastTs = null;
+        updateStats();
+        if (map !== null) {
+          applyData(map, layer, false); // removes all client/arc features
+          map.getView().setCenter(serverXY);
+          map.getView().setZoom(2);
+        }
+        // Brief visual confirmation; clicking again re-arms the timer.
+        resetBtn.classList.add('cleared');
+        resetBtn.textContent = 'cleared!';
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          resetBtn.classList.remove('cleared');
+          resetBtn.textContent = 'reset view';
+        }, 900);
+      };
+      resetBtn.addEventListener('click', resetView);
+
       const loading = document.getElementById('loading');
       const loadingText = document.getElementById('loading-text');
       const progressBar = loading.querySelector('.progress-bar');
@@ -472,34 +659,56 @@
       const events = new EventSource(SSE_URL);
       events.onopen = () => setError('');
 
+      // Progress events can arrive far more often than frames — throttle the
+      // DOM writes with requestAnimationFrame.
+      let progressRaf = 0;
+      let pendingProgress = null;
       events.addEventListener('progress', (event) => {
         try {
-          const { current, total } = JSON.parse(event.data);
+          pendingProgress = JSON.parse(event.data);
+        } catch {
+          return; // Ignore malformed progress events.
+        }
+        if (progressRaf) return;
+        progressRaf = requestAnimationFrame(() => {
+          progressRaf = 0;
+          const { current, total } = pendingProgress;
           const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
           loadingText.textContent = `Parsing access log… ${current.toLocaleString()} / ${total.toLocaleString()} lines`;
           progressBar.style.display = 'block';
           progressFill.style.width = pct + '%';
-        } catch {
-          // Ignore malformed progress events.
+        });
+      });
+
+      const refresh = () => {
+        updateStats();
+        if (map === null) {
+          map = createMap(layer, state.server);
+          applyData(map, layer, true);
+          setupTooltip(map, layer);
+          loading.style.display = 'none';
+        } else {
+          applyData(map, layer, false);
+        }
+      };
+
+      events.addEventListener('snapshot', (event) => {
+        try {
+          applySnapshot(parseSnapshot(JSON.parse(event.data)));
+          refresh();
+        } catch (err) {
+          setError('invalid SSE snapshot: ' + err.message);
         }
       });
 
-      events.onmessage = (event) => {
+      events.addEventListener('delta', (event) => {
         try {
-          const data = parseData(JSON.parse(event.data));
-          updateStats(data);
-          if (map === null) {
-            map = createMap(layer, data.server);
-            applyData(map, layer, data, true);
-            setupTooltip(map, layer);
-            loading.style.display = 'none';
-          } else {
-            applyData(map, layer, data, false);
-          }
+          applyDelta(parseDelta(JSON.parse(event.data)));
+          refresh();
         } catch (err) {
-          setError('invalid SSE event: ' + err.message);
+          setError('invalid SSE delta: ' + err.message);
         }
-      };
+      });
       events.onerror = () => {
         // EventSource auto-retries; onopen clears the banner again.
         if (map === null) {
