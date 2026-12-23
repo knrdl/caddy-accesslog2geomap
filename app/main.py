@@ -53,19 +53,30 @@ class GeoIPReader:
         if not db_path.exists():
             raise FileNotFoundError(f"GeoIP database not found: {db_path}")
         self._reader = geoip2.database.Reader(str(db_path))
-        self._cache: dict[str, Optional[tuple[float, float]]] = {}
+        self._cache: dict[str, Optional[tuple[float, float, Optional[str], Optional[int]]]] = {}
         self._cache_size = cache_size
         log.info("Loaded GeoIP database: %s", db_path)
 
-    def lookup(self, ip: str) -> Optional[tuple[float, float]]:
-        """Return (lon, lat) for an IP, or None if unknown. Cached."""
+    def lookup(self, ip: str) -> Optional[tuple[float, float, Optional[str], Optional[int]]]:
+        """Return (lon, lat, name, accuracy_radius_km) for an IP, or None if unknown. Cached."""
         if ip in self._cache:
             return self._cache[ip]
         result = None
         try:
             r = self._reader.city(ip)
             if r.location.latitude is not None and r.location.longitude is not None:
-                result = (float(r.location.longitude), float(r.location.latitude))
+                # Most specific first: city, then smallest subdivision, then country
+                name = None
+                for record in (r.city, r.subdivisions.most_specific, r.country):
+                    if record and record.name:
+                        name = record.name
+                        break
+                result = (
+                    float(r.location.longitude),
+                    float(r.location.latitude),
+                    name,
+                    r.location.accuracy_radius,
+                )
         except Exception:
             pass  # unknown, private, or invalid IP
         if len(self._cache) >= self._cache_size:
@@ -87,14 +98,20 @@ def parse_log_line(line: str) -> Optional[dict]:
     host = req.get("host", "")
     if not client_ip or not host:
         return None
-    return {"client_ip": client_ip, "host": host, "status": entry.get("status", 0)}
+    return {
+        "client_ip": client_ip,
+        "host": host,
+        "status": entry.get("status", 0),
+        "ts": entry.get("ts"),
+    }
 
 
 class ConnectionAggregator:
     """Aggregates requests by (lon, lat, domain) with success/failed counts.
 
-    Success = 2xx, failed = everything else. No locks needed: these
-    methods never await, so they are atomic on the single-threaded loop.
+    Success = 2xx or 304 (Not Modified), failed = everything else. Also tracks
+    log-wide first_ts/last_ts/count. No locks needed: these methods never
+    await, so they are atomic on the single-threaded loop.
     """
 
     def __init__(self, geoip: GeoIPReader, server_lon: float, server_lat: float):
@@ -102,14 +119,28 @@ class ConnectionAggregator:
         self._server_lon = server_lon
         self._server_lat = server_lat
         self._counts: dict[tuple[float, float, str], list[int]] = defaultdict(lambda: [0, 0])
+        self._cities: dict[tuple[float, float], tuple[str, Optional[int]]] = {}
+        self._first_ts: Optional[float] = None
+        self._last_ts: Optional[float] = None
+        self._count = 0
 
     def add_entry(self, entry: dict) -> bool:
+        self._count += 1
+        ts = entry.get("ts")
+        if ts is not None:
+            if self._first_ts is None or ts < self._first_ts:
+                self._first_ts = ts
+            if self._last_ts is None or ts > self._last_ts:
+                self._last_ts = ts
         coords = self._geoip.lookup(entry["client_ip"])
         if coords is None:
             return False
         lon, lat = round(coords[0], 2), round(coords[1], 2)
+        ckey = (lon, lat)
+        if coords[2] is not None and ckey not in self._cities:
+            self._cities[ckey] = (coords[2], coords[3])
         key = (lon, lat, entry["host"])
-        if 200 <= entry["status"] < 300:
+        if 200 <= entry["status"] < 300 or entry["status"] == 304:
             self._counts[key][0] += 1
         else:
             self._counts[key][1] += 1
@@ -117,13 +148,27 @@ class ConnectionAggregator:
 
     def clear(self) -> None:
         self._counts.clear()
+        self._cities.clear()
+        self._first_ts = None
+        self._last_ts = None
+        self._count = 0
 
     def snapshot(self) -> dict:
-        connections = [
-            [lon, lat, domain, c[0], c[1]]
-            for (lon, lat, domain), c in sorted(self._counts.items())
-        ]
-        return {"server": [self._server_lon, self._server_lat], "connections": connections}
+        connections = []
+        for (lon, lat, domain), c in sorted(self._counts.items()):
+            city = self._cities.get((lon, lat))
+            connections.append([
+                lon, lat, domain, c[0], c[1],
+                city[0] if city else None,
+                city[1] if city else None,
+            ])
+        return {
+            "server": [self._server_lon, self._server_lat],
+            "connections": connections,
+            "first_ts": self._first_ts,
+            "last_ts": self._last_ts,
+            "count": self._count,
+        }
 
 
 def count_lines(path: Path) -> int:
@@ -347,7 +392,7 @@ def resolve_server_coords(geoip: GeoIPReader, domain: str) -> tuple[float, float
     if coords is None:
         raise RuntimeError(f"Cannot geocode server IP {ip}")
     log.info("Server %s -> %s -> %.4f, %.4f", domain, ip, coords[0], coords[1])
-    return coords
+    return coords[0], coords[1]
 
 
 async def on_cleanup(app: web.Application) -> None:

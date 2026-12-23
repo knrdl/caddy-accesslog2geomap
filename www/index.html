@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Caddy Connections</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.3.1/ol.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.11.0/ol.css"
+        integrity="sha256-q8iv1yzBC9KcwUP0Q7rkpoBL08s/smLmtqa8bJJOo08=" crossorigin="anonymous">
   <style>
     html, body {
       margin: 0;
@@ -27,6 +28,10 @@
       pointer-events: none;
       white-space: nowrap;
       z-index: 10;
+    }
+    #tooltip .city {
+      font-weight: 600;
+      margin-bottom: 2px;
     }
     #tooltip .ok { color: #7ee787; }
     #tooltip .fail { color: #ff7b72; }
@@ -55,6 +60,29 @@
       border-radius: 4px;
       font-size: 14px;
       z-index: 20;
+    }
+    #controls {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      padding: 6px 10px;
+      background: rgba(255, 255, 255, 0.9);
+      border-radius: 4px;
+      font-size: 13px;
+      z-index: 15;
+      user-select: none;
+    }
+    #controls label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    #stats {
+      margin-top: 4px;
+      color: #555;
+      font-size: 12px;
+      white-space: pre-line;
     }
     #loading {
       position: absolute;
@@ -104,13 +132,18 @@
   <div id="map"></div>
   <div id="tooltip"></div>
   <div id="error" hidden></div>
+  <div id="controls">
+    <label><input type="checkbox" id="toggle-connections" checked> connection lines</label>
+    <div id="stats"></div>
+  </div>
   <div id="loading">
     <div class="spinner"></div>
     <div class="progress-bar"><div class="fill"></div></div>
     <div id="loading-text">Parsing access log&hellip;</div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/ol@10.3.1/dist/ol.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/ol@10.11.0/dist/ol.js"
+          integrity="sha256-pOYH6YtWhG1UPiExFhcghFx6gBcNXwCqK8i2xOD5GUo=" crossorigin="anonymous"></script>
   <script>
     'use strict';
 
@@ -123,9 +156,10 @@
       throw new Error('OpenLayers (ol) is not defined');
     }
 
-    // SSE payloads are compact arrays; success = 2xx, failed = the rest.
+    // SSE payloads are compact arrays; success = 2xx or 304, failed = the rest.
+    // Top level also has first_ts/last_ts/count for the whole log.
     const SERVER_FIELDS = ['lon', 'lat'];
-    const CONNECTION_FIELDS = ['lon', 'lat', 'domain', 'success', 'failed'];
+    const CONNECTION_FIELDS = ['lon', 'lat', 'domain', 'success', 'failed', 'city', 'accuracy_radius'];
 
     const parseRow = (row, fields) => {
       if (!Array.isArray(row) || row.length !== fields.length) {
@@ -140,7 +174,10 @@
       }
       return {
         server: parseRow(data.server, SERVER_FIELDS),
-        connections: data.connections.map((row) => parseRow(row, CONNECTION_FIELDS))
+        connections: data.connections.map((row) => parseRow(row, CONNECTION_FIELDS)),
+        firstTs: typeof data.first_ts === 'number' ? data.first_ts : null,
+        lastTs: typeof data.last_ts === 'number' ? data.last_ts : null,
+        count: typeof data.count === 'number' ? data.count : null
       };
     };
 
@@ -148,6 +185,20 @@
       const box = document.getElementById('error');
       box.textContent = message;
       box.hidden = !message;
+    };
+
+    // unix seconds; null = no entries yet
+    const fmtTs = (ts) => (ts === null ? '-' : new Date(ts * 1000).toLocaleString());
+
+    // Three lines: count, first ts, last ts. X summed from rows, Y from server.
+    const updateStats = (data) => {
+      const visible = data.connections.reduce((sum, c) => sum + c.success + c.failed, 0);
+      const total = data.count === null ? visible : data.count;
+      const countText = visible === total
+        ? `${visible.toLocaleString()} requests`
+        : `${visible.toLocaleString()}/${total.toLocaleString()} requests geocoded`;
+      document.getElementById('stats').textContent =
+        [countText, fmtTs(data.firstTs), fmtTs(data.lastTs)].join('\n');
     };
 
     // Quadratic-bezier arc in mercator space; liftFactor sets the curvature
@@ -208,6 +259,8 @@
         kind: 'connection',
         outcome: outcome,
         count: count,
+        city: coord.city || null,
+        radius: coord.radius,
         domains: domainBreakdown(coord.rows)
       });
     };
@@ -218,6 +271,8 @@
         kind: 'client',
         success: success,
         failed: failed,
+        city: coord.city || null,
+        radius: coord.radius,
         domains: domainBreakdown(coord.rows)
       });
     };
@@ -228,9 +283,14 @@
       connections.forEach((c) => {
         const key = c.lon + ',' + c.lat;
         if (!byCoord.has(key)) {
-          byCoord.set(key, { lon: c.lon, lat: c.lat, rows: [] });
+          byCoord.set(key, { lon: c.lon, lat: c.lat, city: null, radius: null, rows: [] });
         }
-        byCoord.get(key).rows.push(c);
+        const coord = byCoord.get(key);
+        if (!coord.city && c.city) {
+          coord.city = c.city;
+          coord.radius = typeof c.accuracy_radius === 'number' ? c.accuracy_radius : null;
+        }
+        coord.rows.push(c);
       });
 
       const features = [new ol.Feature({
@@ -283,8 +343,13 @@
       });
     };
 
+    // Connection lines toggle, default on.
+    let showConnections = true;
+
     const featureStyle = (feature) => {
-      switch (feature.get('kind')) {
+      const kind = feature.get('kind');
+      if (kind === 'connection' && !showConnections) return null;
+      switch (kind) {
         case 'server':
           return serverStyle;
         case 'client':
@@ -297,6 +362,7 @@
     const createMap = (layer, server) => {
       const map = new ol.Map({
         target: 'map',
+        controls: ol.control.defaults.defaults({ zoom: false }).extend([new ol.control.ScaleLine()]),
         layers: [
           new ol.layer.Tile({
             source: new ol.source.OSM()
@@ -366,7 +432,15 @@
         tooltip.style.display = show ? 'block' : 'none';
         if (!show) return;
 
-        tooltip.replaceChildren(domainTable(feature.get('domains')));
+        // City label only on the location dots, not on the connection lines.
+        const parts = [];
+        if (feature.get('kind') === 'client') {
+          const city = feature.get('city') || '-';
+          const radius = feature.get('radius');
+          parts.push(el('div', radius ? `${city} (~${radius} km)` : city, 'city'));
+        }
+        parts.push(domainTable(feature.get('domains')));
+        tooltip.replaceChildren(...parts);
         tooltip.style.left = (evt.pixel[0] + 14) + 'px';
         tooltip.style.top = (evt.pixel[1] + 14) + 'px';
       });
@@ -381,6 +455,12 @@
       const layer = new ol.layer.Vector({
         source: new ol.source.Vector(),
         style: featureStyle
+      });
+
+      const toggle = document.getElementById('toggle-connections');
+      toggle.addEventListener('change', () => {
+        showConnections = toggle.checked;
+        layer.changed(); // re-render with new visibility
       });
 
       const loading = document.getElementById('loading');
@@ -407,6 +487,7 @@
       events.onmessage = (event) => {
         try {
           const data = parseData(JSON.parse(event.data));
+          updateStats(data);
           if (map === null) {
             map = createMap(layer, data.server);
             applyData(map, layer, data, true);
